@@ -201,8 +201,9 @@ tests' dependencies), and an executable key none of whose runs is is not
 globbed (so a job runs the python tests without the binaries being built).
 A selected python file that fails to import is a failing job of its own,
 `python3 -um <module>`, in every run that selected it (its tags, prefix and
-phase), with the error in its log and the fixtures its file declares (their
-consumers do not run); the other tests still run.
+phase), with the error in its log, the fixtures its keys declare (file, class
+and method: their consumers do not run) and its keys' `Class.method` names
+(for `--regex`); the other tests still run.
 
 ## Stalled jobs, logs and CI
 

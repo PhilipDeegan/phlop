@@ -575,6 +575,24 @@ class LoadConfigTestsValidationTest(unittest.TestCase):
         self.assertEqual(len(broken), 1)
         self.assertEqual(broken[0].provides, {"data"})
 
+    def test_an_import_failure_keeps_its_class_and_method_fixtures(self):
+        self._write_broken()
+        self._write_config(
+            "test_broken.py:BrokenTest: {provides: [a]}\n"
+            "test_broken.py:BrokenTest.test_it: {provides: [b]}\n"
+        )
+        broken = [j for j in self._jobs() if "test_broken" in j.cmd]
+        self.assertEqual(len(broken), 1)
+        self.assertEqual(broken[0].provides, {"a", "b"})
+
+    def test_an_import_failure_keeps_its_configured_names(self):
+        self._write_broken()
+        self._write_config("test_broken.py:BrokenTest.test_it: [{}]\n")
+        broken = [j for j in self._jobs() if "test_broken" in j.cmd]
+        self.assertEqual(len(broken), 1)
+        self.assertEqual(broken[0].test_names, ["BrokenTest.test_it"])
+        self.assertNotIn("BrokenTest", broken[0].cmd)  # runs the module only
+
     def test_a_paths_file_is_selected_by_its_own_key(self):
         self._write_config(
             "paths: [test_scratch.py]\ntest_scratch.py: [{tags: [mpi]}]\n"

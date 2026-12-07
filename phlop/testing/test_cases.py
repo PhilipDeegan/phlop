@@ -690,6 +690,15 @@ def _phase_name(phase, index):
     return str(phase.get("name") or index)
 
 
+def _fixtures_named(keys):
+    """the fixtures every dict entry of `keys` declares, together"""
+    found = (frozenset(), frozenset(), frozenset())
+    for key, entry in keys.items():
+        if isinstance(entry, dict):
+            found = tuple(a | b for a, b in zip(found, _entry(entry, key)[1]))
+    return found
+
+
 def _entry(value, where):
     """(variants, fixtures) of a key's value: a list of variants, or a dict
     declaring fixtures only, or nothing (run once)"""
@@ -888,25 +897,35 @@ class _ConfigWalk:
 
     def _selected_by(self, filename, keys):
         """from the config alone, the runs of python file `filename` the tags
-        select, each (scope, phase, variants, its file's fixtures): none, and
-        the file is not imported"""
+        select, each (scope, phase, variants, fixtures, names): the fixtures and
+        `Class[.method]` names of every key of its scope naming the file. None
+        selected: the file is not imported"""
         runs = {}  # (scope, variant): one run, however many keys name it
         file_wide = False  # a key naming the whole file claims every test of it
         for i, k in enumerate(keys):
-            fixtures = _fixtures_for(k.keys, filename, "", "")
-            for key, value in k.keys.items():
-                if key.partition(":")[0] != filename:
-                    continue
+            named = {
+                key: value
+                for key, value in k.keys.items()
+                if key.partition(":")[0] == filename
+            }
+            fixtures = _fixtures_named(named)
+            names = [key.partition(":")[2] for key in named if ":" in key]
+            for key, value in named.items():
                 file_wide |= key == filename
                 variants = _entry(value, key)[0]  # a fixtures only dict: runs once
                 for v in variants or [{}]:
                     if self.selected(nest(k.scope, v).get("tags") or []):
-                        at = (i, repr(v) if variants else None)
-                        runs[at] = k.scope, k.phase, [v] if variants else None, fixtures
-        top = keys[0]
-        if not file_wide and self.selected(top.scope.get("tags") or []):
-            fixtures = _fixtures_for(top.keys, filename, "", "")
-            runs.setdefault((0, None), (top.scope, top.phase, None, fixtures))
+                        runs[(i, repr(v))] = (
+                            k.scope,
+                            k.phase,
+                            [v] if variants else None,
+                            fixtures,
+                            names,
+                        )
+            if not i:
+                top = k.scope, k.phase, None, fixtures, names
+        if not file_wide and self.selected(keys[0].scope.get("tags") or []):
+            runs.setdefault((0, repr({})), top)  # its unnamed tests
         return list(runs.values())
 
     def _executables(self, directory, key, value, scope, phase, label):
@@ -1000,12 +1019,12 @@ class _ConfigWalk:
         logger.warning(f"{py_file}: import failed, run to fail: {error}")
         module = str(py_file).replace(os.path.sep, ".")[:-3]
         cmd = python3_test_cmd(module, [], self.python_flags)
-        for scope, phase, variants, fixtures in selecting:
+        for scope, phase, variants, fixtures, names in selecting:
             log = _unique_path(
                 str(_LOG_DIR / ".phlop" / _log_subpath(py_file.with_suffix(""))),
                 self.used_logs,
             )
-            self._jobs(lambda _: cmd, log, variants, scope, phase, [], fixtures)
+            self._jobs(lambda _: cmd, log, variants, scope, phase, names, fixtures)
 
     def _jobs(self, base, log, variants, scope, phase, test_names, fixtures):
         """a job per variant nested in `scope` (one if no variants), those the
