@@ -56,9 +56,9 @@ def cli_args_parser():
             "and just run discovered tests with defaults"
         ),
         tags=(
-            "Comma-separated tags to opt into running tagged .phlop.exec.yaml "
-            "variants (tagged variants are skipped unless requested here); "
-            "untagged/undeclared tests are unaffected and always run"
+            "Comma-separated tags selecting .phlop.exec.yaml runs; @ is the "
+            "untagged ones' (the default): --tags mpi runs only mpi's, "
+            "--tags mpi,@ the untagged too"
         ),
         phases=(
             "Comma-separated phases (names, or 1-based indices) of the input "

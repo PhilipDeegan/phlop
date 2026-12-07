@@ -2,6 +2,7 @@
 
 import glob as globmod
 import itertools
+import logging
 import os
 import re
 import shlex
@@ -16,6 +17,11 @@ from phlop.procs.parallel_processor import Job
 from phlop.reflection import class_file, classes_in_file
 from phlop.sys import extend_sys_path
 from phlop.testing.exec_scope import RESERVED_KEYS, nest, scope_of
+
+logger = logging.getLogger(__name__)
+
+# an untagged run's tag: `--tags a,@` runs a's and the untagged; no --tags is `@`
+UNTAGGED = "@"
 
 _LOG_DIR = Path(os.environ.get("PHLOP_LOG_DIR", os.getcwd()))
 CMD_PREFIX = ""
@@ -684,6 +690,15 @@ def _phase_name(phase, index):
     return str(phase.get("name") or index)
 
 
+def _fixtures_named(keys):
+    """the fixtures every dict entry of `keys` declares, together"""
+    found = (frozenset(), frozenset(), frozenset())
+    for key, entry in keys.items():
+        if isinstance(entry, dict):
+            found = tuple(a | b for a, b in zip(found, _entry(entry, key)[1]))
+    return found
+
+
 def _entry(value, where):
     """(variants, fixtures) of a key's value: a list of variants, or a dict
     declaring fixtures only, or nothing (run once)"""
@@ -783,7 +798,6 @@ class _ConfigWalk:
         self.loader = unittest.TestLoader()
         self.jobs = []
         self.keys = []  # every _Keys, for the stale check
-        self.exe_keys = []  # (label, key, matched anything)
         self.scanned = {}  # directory -> names of the python files scanned
         self.seen = set()  # (directory, config) walked
         self.seen_files = set()  # python files scanned
@@ -871,14 +885,60 @@ class _ConfigWalk:
         for parent, files in py_files.items():
             self.directory(parent, scope, phase, py_files=files)
 
+    def selected(self, run_tags):
+        """a run with `run_tags` (none: `@`) runs if the tags asked for (none:
+        `@`) name one of them"""
+        return bool((set(run_tags) or {UNTAGGED}) & (self.tags or {UNTAGGED}))
+
+    def _any_selected(self, scope, variants):
+        return any(
+            self.selected(nest(scope, v).get("tags") or []) for v in (variants or [{}])
+        )
+
+    def _selected_by(self, filename, keys):
+        """from the config alone, the runs of python file `filename` the tags
+        select, each (scope, phase, variants, fixtures, names): the fixtures and
+        `Class[.method]` names of every key of its scope naming the file. None
+        selected: the file is not imported"""
+        runs = {}  # (scope, variant): one run, however many keys name it
+        file_wide = False  # a key naming the whole file claims every test of it
+        for i, k in enumerate(keys):
+            named = {
+                key: value
+                for key, value in k.keys.items()
+                if key.partition(":")[0] == filename
+            }
+            fixtures = _fixtures_named(named)
+            names = [key.partition(":")[2] for key in named if ":" in key]
+            for key, value in named.items():
+                file_wide |= key == filename
+                variants = _entry(value, key)[0]  # a fixtures only dict: runs once
+                for v in variants or [{}]:
+                    if self.selected(nest(k.scope, v).get("tags") or []):
+                        runs[(i, repr(v))] = (
+                            k.scope,
+                            k.phase,
+                            [v] if variants else None,
+                            fixtures,
+                            names,
+                        )
+            if not i:
+                top = k.scope, k.phase, None, fixtures, names
+        if not file_wide and self.selected(keys[0].scope.get("tags") or []):
+            runs.setdefault((0, repr({})), top)  # its unnamed tests
+        return list(runs.values())
+
     def _executables(self, directory, key, value, scope, phase, label):
+        variants, fixtures = _entry(value, key)
+        if not self._any_selected(scope, variants):
+            return  # not asked for: neither looked for nor run
         exes = [
             p
             for p in _glob(directory, key)
             if os.path.isfile(p) and os.access(p, os.X_OK)
         ]
-        self.exe_keys.append((label, key, bool(exes)))
-        variants, fixtures = _entry(value, key)
+        if not exes:  # not built here, say
+            logger.warning(f"{label}: {key} matches no executable, nothing run")
         for exe in exes:
 
             def base(scope, exe=exe):
@@ -897,10 +957,18 @@ class _ConfigWalk:
         scanned = self.scanned.setdefault(directory.resolve(), set())
         for py_file in files:
             if py_file.resolve() in self.seen_files:
-                continue  # reached before, runs once
-            self.seen_files.add(py_file.resolve())
+                continue  # selected before, runs once
+            selecting = self._selected_by(py_file.name, keys)
+            if not selecting:
+                continue  # not asked for: not imported, its keys not checked
+            self.seen_files.add(py_file.resolve())  # a later visit may select it
+            try:
+                classes = classes_in_file(py_file, unittest.TestCase)
+            except Exception as e:  # noqa: BLE001 - any error a module raises importing
+                # its own failing job: the error in its log
+                self._unimportable(py_file, selecting, e)
+                continue
             scanned.add(py_file.name)
-            classes = classes_in_file(py_file, unittest.TestCase)
             all_methods = {c: _test_methods(self.loader, c) for c in classes}
 
             variant_lists = {}  # id -> variants list from a config
@@ -943,14 +1011,28 @@ class _ConfigWalk:
                     fixtures,
                 )
 
+    def _unimportable(self, py_file, selecting, error):
+        """a python file that fails to import: a job running it in every run
+        that selected it, each failing with the import error in its log and
+        providing what the file's fixtures declare (so their consumers do not
+        run), the other tests unaffected"""
+        logger.warning(f"{py_file}: import failed, run to fail: {error}")
+        module = str(py_file).replace(os.path.sep, ".")[:-3]
+        cmd = python3_test_cmd(module, [], self.python_flags)
+        for scope, phase, variants, fixtures, names in selecting:
+            log = _unique_path(
+                str(_LOG_DIR / ".phlop" / _log_subpath(py_file.with_suffix(""))),
+                self.used_logs,
+            )
+            self._jobs(lambda _: cmd, log, variants, scope, phase, names, fixtures)
+
     def _jobs(self, base, log, variants, scope, phase, test_names, fixtures):
-        """a job per variant nested in `scope` (one if no variants), tagged
-        ones only if asked for with `tags`"""
+        """a job per variant nested in `scope` (one if no variants), those the
+        tags asked for select (see selected)"""
         runs = [(None, {})] if not variants else list(enumerate(variants))
         for index, variant in runs:
             run_scope = nest(scope, variant)
-            run_tags = set(run_scope.get("tags") or [])
-            if run_tags and not (self.tags and (run_tags & self.tags)):
+            if not self.selected(run_scope.get("tags") or []):
                 continue
             path = log
             if log and index is not None:
@@ -969,8 +1051,9 @@ class _ConfigWalk:
             self.jobs.append(_with_fixtures(job, _fixtures_in(variant, job.cmd)))
 
     def check_stale(self):
-        """every declared key matched something: a python key whose file was
-        scanned (or does not exist), an executable key"""
+        """every python key of a scanned file matched a test, and none names a
+        file that doesn't exist (an executable key matching nothing only warns:
+        not built)"""
         used = {(k.label, key) for k in self.keys for key in k.used}
         stale = []
         for k in self.keys:
@@ -981,7 +1064,6 @@ class _ConfigWalk:
                     continue
                 if filename in scanned or not (k.directory / filename).exists():
                     stale.append(f"{k.label}: {key}")
-        stale += [f"{label}: {key}" for label, key, ok in self.exe_keys if not ok]
         if stale:
             raise ValueError(
                 f"{CONFIG_FILENAME} references tests that were never found "
@@ -1040,13 +1122,19 @@ def load_config_tests(
     reached from itself through `paths:` is an error.
 
     Tests/files not declared in a config (or with no config present at all)
-    run once, as normal. Tagged runs are opt-in: they only run when `tags` is
-    given and intersects with their tags. Untagged ones always run.
+    run once, as normal. Runs are selected by `tags`: an untagged run's tag is
+    `@`, and no `tags` means `@`, so a plain scan runs the untagged ones,
+    `tags=["mpi"]` only the mpi ones and `["mpi", "@"]` both. Nothing not
+    selected is looked at: a python file none of whose runs is selected is not
+    imported, an executable key none of whose runs is is not globbed.
 
-    Every key must match: a python key one of the tests scanned (or name a file
-    not scanned, as when one file is given), an executable key an executable
-    file. A stale or mistyped entry raises a ValueError rather than silently
-    doing nothing.
+    A selected python file that fails to import becomes a job running it, which
+    fails with the error in its log; the other tests are unaffected. A selected
+    executable key matching nothing (not built) is a warning. A python key of a
+    scanned file must match one of its tests, and one naming a file that
+    doesn't exist is an error (as when one file is given, a key may name a file
+    not scanned): a stale or mistyped entry raises a ValueError rather than
+    silently doing nothing.
 
     `phases` (names, or 1-based indices) of the input directory's config: only
     those run, not its unphased entries.

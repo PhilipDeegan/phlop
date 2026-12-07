@@ -1,5 +1,6 @@
 # tests/_phlop/run/test_test_cases.py
 
+import importlib
 import os
 import shlex
 import shutil
@@ -395,8 +396,15 @@ class LoadConfigTestsTest(unittest.TestCase):
         self.assertEqual(scaled[0].cores, 1)
         self.assertIsNone(scaled[0].working_dir)
         self.assertTrue(scaled[0].log_file_path.endswith("_small"))
-        # undeclared/untagged tests are unaffected by --tags
-        self.assertEqual(len(plain), 1)
+        # untagged tests are @'s: not selected by --tags small alone
+        self.assertEqual(plain, [])
+
+    def test_at_selects_the_untagged_too(self):
+        jobs = self._by_cmd_substr(
+            self._jobs(tags=["small", "@"]), "ExecConfigDemoTest"
+        )
+        self.assertEqual(len([j for j in jobs if "test_scaled" in j.cmd]), 1)
+        self.assertEqual(len([j for j in jobs if "test_plain" in j.cmd]), 1)
 
     def test_tags_opts_into_mpirun_and_threads_variant(self):
         jobs = self._by_cmd_substr(self._jobs(tags=["high_load"]), "test_scaled")
@@ -453,6 +461,7 @@ class LoadConfigTestsValidationTest(unittest.TestCase):
             f"_scratch_config_validation_{self._testMethodName}.test_scratch"
         )
         self._scratch.mkdir(exist_ok=True)
+        importlib.invalidate_caches()  # tests/_phlop's listing, cached before it
         (self._scratch / "__init__.py").write_text("")
         (self._scratch / "test_scratch.py").write_text(
             "import unittest\n\n\n"
@@ -476,6 +485,132 @@ class LoadConfigTestsValidationTest(unittest.TestCase):
     def test_no_error_when_all_keys_match(self):
         self._write_config("test_scratch.py:ScratchTest.test_it:\n  - tags: [x]\n")
         load_config_tests(str(self._scratch))  # should not raise
+
+    def _jobs(self, tags=None, phases=None):
+        batches = load_config_tests(str(self._scratch), tags=tags, phases=phases)
+        return [job for batch in batches for job in batch.tests]
+
+    def _write_broken(self):
+        (self._scratch / "test_broken.py").write_text(
+            "import unittest\nimport phlop_no_such_module  # noqa\n\n\n"
+            "class BrokenTest(unittest.TestCase):\n"
+            "    def test_it(self):\n"
+            "        pass\n"
+        )
+
+    def test_a_file_not_selected_is_not_imported(self):
+        self._write_broken()
+        self._write_config("test_scratch.py:ScratchTest.test_it:\n  - tags: [x]\n")
+        jobs = self._jobs(tags=["x"])  # test_broken.py is @'s: never imported
+        self.assertEqual([j for j in jobs if "test_broken" in j.cmd], [])
+        self.assertEqual(len([j for j in jobs if "ScratchTest.test_it" in j.cmd]), 1)
+
+    def test_a_selected_file_failing_to_import_is_a_job_of_its_own(self):
+        self._write_broken()
+        jobs = self._jobs()  # both untagged: test_broken.py fails to import
+        broken = [j for j in jobs if "test_broken" in j.cmd]
+        self.assertEqual(len(broken), 1)
+        self.assertTrue(broken[0].cmd.rstrip().endswith("test_broken"))  # the module
+        self.assertEqual(len([j for j in jobs if "ScratchTest.test_it" in j.cmd]), 1)
+        result = subprocess.run(
+            broken[0].cmd, check=False, shell=True, capture_output=True, text=True
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("phlop_no_such_module", result.stderr)
+
+    def test_a_phase_fixtures_only_key_is_selected_by_the_phase_tags(self):
+        self._write_config("phases:\n  - tags: [mpi]\n    test_scratch.py: {}\n")
+        jobs = self._jobs(tags=["mpi"])
+        self.assertEqual(len([j for j in jobs if "ScratchTest.test_it" in j.cmd]), 1)
+        self.assertEqual(self._jobs(), [])  # all its tests are the phase's
+
+    def test_a_file_wide_tagged_file_is_not_imported_untagged(self):
+        self._write_broken()
+        self._write_config("test_broken.py: [{tags: [cpp]}]\n")
+        with self.assertNoLogs("phlop.testing.test_cases", "WARNING"):
+            jobs = self._jobs()  # every test of test_broken.py is cpp's
+        self.assertEqual([j for j in jobs if "test_broken" in j.cmd], [])
+
+    def test_a_tagged_file_failing_to_import_fails_under_its_tags(self):
+        self._write_broken()
+        self._write_config("test_broken.py: [{tags: [mpi]}]\n")
+        jobs = self._jobs(tags=["mpi"])
+        self.assertEqual(len([j for j in jobs if "test_broken" in j.cmd]), 1)
+
+    def test_a_phase_file_failing_to_import_fails_in_the_phase(self):
+        self._write_broken()
+        self._write_config("phases:\n  - tags: [mpi]\n    test_broken.py: {}\n")
+        jobs = self._jobs(tags=["mpi"])
+        self.assertEqual(len([j for j in jobs if "test_broken" in j.cmd]), 1)
+
+    def test_an_import_failure_fails_in_every_selected_variant(self):
+        self._write_broken()
+        self._write_config("test_broken.py: [{tags: [a]}, {tags: [b]}]\n")
+        jobs = self._jobs(tags=["a", "b"])
+        self.assertEqual(len([j for j in jobs if "test_broken" in j.cmd]), 2)
+
+    def test_an_import_failure_fails_once_per_run(self):
+        self._write_broken()
+        self._write_config(
+            "test_broken.py:BrokenTest.test_it: [{tags: [a]}]\n"
+            "test_broken.py:BrokenTest: [{tags: [a]}]\n"
+        )
+        jobs = self._jobs(tags=["a"])
+        self.assertEqual(len([j for j in jobs if "test_broken" in j.cmd]), 1)
+
+    def test_an_import_failure_fails_in_every_phase(self):
+        self._write_broken()
+        self._write_config(
+            "phases:\n"
+            "  - name: one\n    test_broken.py: {}\n"
+            "  - name: two\n    test_broken.py: {}\n"
+        )
+        jobs = self._jobs(phases=["two"])
+        self.assertEqual(len([j for j in jobs if "test_broken" in j.cmd]), 1)
+
+    def test_an_import_failure_keeps_its_file_fixtures(self):
+        self._write_broken()
+        self._write_config("test_broken.py: {provides: [data]}\n")
+        broken = [j for j in self._jobs() if "test_broken" in j.cmd]
+        self.assertEqual(len(broken), 1)
+        self.assertEqual(broken[0].provides, {"data"})
+
+    def test_an_import_failure_keeps_its_class_and_method_fixtures(self):
+        self._write_broken()
+        self._write_config(
+            "test_broken.py:BrokenTest: {provides: [a]}\n"
+            "test_broken.py:BrokenTest.test_it: {provides: [b]}\n"
+        )
+        broken = [j for j in self._jobs() if "test_broken" in j.cmd]
+        self.assertEqual(len(broken), 1)
+        self.assertEqual(broken[0].provides, {"a", "b"})
+
+    def test_an_import_failure_keeps_its_configured_names(self):
+        self._write_broken()
+        self._write_config("test_broken.py:BrokenTest.test_it: [{}]\n")
+        broken = [j for j in self._jobs() if "test_broken" in j.cmd]
+        self.assertEqual(len(broken), 1)
+        self.assertEqual(broken[0].test_names, ["BrokenTest.test_it"])
+        self.assertNotIn("BrokenTest", broken[0].cmd)  # runs the module only
+
+    def test_a_paths_file_is_selected_by_its_own_key(self):
+        self._write_config(
+            "paths: [test_scratch.py]\ntest_scratch.py: [{tags: [mpi]}]\n"
+        )
+        jobs = self._jobs(tags=["mpi"])
+        self.assertEqual(len([j for j in jobs if "ScratchTest.test_it" in j.cmd]), 1)
+
+    def test_an_executable_key_matching_nothing_warns(self):
+        self._write_config('"bin/*": [{}]\n')
+        with self.assertLogs("phlop.testing.test_cases", "WARNING") as logs:
+            jobs = self._jobs()
+        self.assertIn("bin/*", "\n".join(logs.output))
+        self.assertEqual(len(jobs), 1)  # ScratchTest.test_it
+
+    def test_an_executable_key_not_selected_is_not_looked_for(self):
+        self._write_config('"bin/*": [{tags: [cpp]}]\n')
+        with self.assertNoLogs("phlop.testing.test_cases", "WARNING"):
+            self._jobs()
 
 
 class LogSubpathTest(unittest.TestCase):

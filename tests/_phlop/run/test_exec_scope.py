@@ -351,10 +351,11 @@ class ConfigChainTest(unittest.TestCase):
         self.config("paths: [sub, sub]\n")
         self.assertEqual(len(self.by_name()["TestSub.test_a"]), 1)
 
-    def test_stale_executable(self):
+    def test_unbuilt_executable_warns(self):
         self.config("bin/not_exe.sh: [{}]\n")
-        with self.assertRaisesRegex(ValueError, "not_exe"):
+        with self.assertLogs("phlop.testing.test_cases", "WARNING") as logs:
             self.jobs()
+        self.assertIn("not_exe", "\n".join(logs.output))
 
     def test_stale_in_chained_file(self):
         self.config("path: sub\n")
@@ -370,7 +371,8 @@ class ConfigChainTest(unittest.TestCase):
             "  - {}\n"
             "  - {}\n"
         )
-        jobs = self.by_name(tags=["mpi"])
+        self.assertEqual(len(self.by_name(tags=["mpi"])["two.sh"]), 2)  # mpi's only
+        jobs = self.by_name(tags=["mpi", "@"])
         one = jobs["one.sh"]
         self.assertEqual(len(jobs["two.sh"]), 4)
         self.assertEqual(one[2].cmd, str(self.dir / "bin" / "one.sh"))  # no sub/..

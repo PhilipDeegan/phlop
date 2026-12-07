@@ -25,7 +25,7 @@ Invoked as `python3 -m phlop.run.test_cases [options]`.
 | `--rerun` | `1` | Number of times to re-execute each discovered test (duplicates the job, suffixing `log_file_path` with `_<i>`). |
 | `--logging` | `1` | `0`=off, `1`=on non-zero exit code, `2`=always. Logs go to `.phlop/<dir>/[<mpirun\|mpiexec\|srun>_n_<N>/]<file>/<Class>/<method>.stdout/.stderr` (a ctest entry run as-is: `.phlop/<working_dir>/[<mpirun\|mpiexec\|srun>_n_<N>/]<ctest name>`, entries running the same script there grouped as `<common start of their names>/<rest>`, e.g. `sample-data/1d-h5`); each `.stdout` starts with the exact command run. With `1` a job's logs are written to a temporary directory while it runs (the stall check watches them) and moved under `.phlop/` only if it fails: nothing is written there for a job that passes. |
 | `--no-phlop-exec-yaml` | `False` | Ignore any `.phlop.exec.yaml` configs found while scanning; just run discovered tests once each, with defaults. Has no effect together with `--cmake` (cmake discovery reads only fixtures from `.phlop.exec.yaml` - see below). |
-| `--tags` | `None` | Comma-separated tags to opt into running tagged `.phlop.exec.yaml` variants (tagged variants are otherwise skipped). Untagged/undeclared tests are unaffected and always run. |
+| `--tags` | `@` | Comma-separated tags selecting the runs that go: a run goes if one of its tags is asked for. An untagged run's tag is `@`, so the default runs the untagged ones, `--tags mpi` only the `mpi` ones and `--tags mpi,@` both. See [Tags](#tags). |
 | `--phases` | `None` | Comma-separated phases (names, or 1-based indices) of the input directory's `.phlop.exec.yaml` to run; its unphased entries are skipped (see [Scopes, chaining and phases](#scopes-chaining-and-phases)). |
 
 ## Discovery modes
@@ -74,7 +74,7 @@ extra env/prefix/working_dir.
   that doesn't have its own qualified entry.
 - The value is always a **list** of variant dicts - a test can have several
   variants (e.g. `small`/`large` sizings), each becoming its own job when
-  its tags are opted into (or unconditionally, if untagged).
+  its tags are selected (see [Tags](#tags)).
 - An empty list (`[]`) is equivalent to no entry: the test runs once, as
   normal.
 - Any key not naming a `.py` file is a glob of **executables** relative to
@@ -83,19 +83,20 @@ extra env/prefix/working_dir.
   logged under `.phlop/<path of the binary>_<variant>`, `<variant>` being its
   own tags and launch (`mpi_mpirun_n_8`), joined with `_`, else its index.
 
-**Every key must reference something that actually exists.** After
-scanning a directory, `load_config_tests` raises `ValueError` if any
-declared key never matched a real `Class`/`Class.method` found in that
-directory (or an executable key matched no executable file; keys of every
-chained file are checked) - this catches typos, wrong separators (`.` instead of `:`),
-missing `.py` extensions, and stale entries left over after a rename, rather
-than silently doing nothing.
+**Every python key must reference something that actually exists.** After
+scanning a directory, `load_config_tests` raises `ValueError` if a declared
+key of a scanned file never matched a real `Class`/`Class.method` in it, or
+names a file that doesn't exist (keys of every chained file are checked) -
+this catches typos, wrong separators (`.` instead of `:`), missing `.py`
+extensions, and stale entries left over after a rename, rather than silently
+doing nothing. An executable key matching nothing is a warning instead: a
+binary not built in this job (a job building only what it tests) is normal.
 
 ### Variant fields
 
 | Field | Type | Effect |
 |---|---|---|
-| `tags` | list of str | Opts this variant in via `--tags` on the CLI. A **tagged** variant only runs when `--tags` is passed and intersects with it. An **untagged** variant (no `tags`, or empty) always runs regardless of `--tags` - this keeps anything relying on e.g. `mpirun` or other unavailable/heavy resources off by default. |
+| `tags` | list of str | Selects this variant with `--tags` on the CLI (see [Tags](#tags)): it runs when `--tags` names one of them. An **untagged** variant's tag is `@`, run by default. |
 | `prefix` | str | Prepended to the test's invocation, e.g. an `mpirun -n 2` wrapper. |
 | `env` | dict | Extra environment variables for this run (merged into the job's env). |
 | `working_dir` | str | Working directory for this run. |
@@ -175,10 +176,34 @@ test_test_cases.py:ExecConfigDemoTest.test_scaled:
 ```
 
 - `ExecConfigDemoTest.test_scaled` gets 3 variants; none run by default
-  (all are tagged). `--tags small` opts in just the first; `--tags
-  thread_pool,high_load` would opt in the second and third.
+  (all are tagged). `--tags small` selects just the first; `--tags
+  thread_pool,high_load` the second and third.
 - Any other test in `test_test_cases.py`, or any test in a different file in
-  the same directory, is unaffected and runs once, as normal.
+  the same directory, is untagged: it runs once by default, and with `--tags
+  small` only if `@` is asked for too (`--tags small,@`).
+
+### Tags
+
+Every run has tags: its own and its scopes' (`tags:` nests like the other
+scope keys), and an untagged run has `@`. `--tags` selects runs, by default
+`@`:
+
+| `--tags` | runs |
+|---|---|
+| (none) | the untagged |
+| `mpi` | the `mpi` ones only |
+| `mpi,@` | the `mpi` ones and the untagged |
+| `cpp` | the `cpp` ones only: e.g. a job that built the C++ tests and nothing else |
+
+Nothing not selected is looked at: a python file none of whose runs is
+selected is not imported (so a job runs `--tags cpp` without the python
+tests' dependencies), and an executable key none of whose runs is is not
+globbed (so a job runs the python tests without the binaries being built).
+A selected python file that fails to import is a failing job of its own,
+`python3 -um <module>`, in every run that selected it (its tags, prefix and
+phase), with the error in its log, the fixtures its keys declare (file, class
+and method: their consumers do not run) and its keys' `Class.method` names
+(for `--regex`); the other tests still run.
 
 ## Stalled jobs, logs and CI
 
