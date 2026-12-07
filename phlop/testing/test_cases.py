@@ -887,11 +887,13 @@ class _ConfigWalk:
         )
 
     def _selected_by(self, filename, keys):
-        """from the config alone, a run of python file `filename` the tags
-        select, as (scope, phase, variants): None if none could be, and then
+        """from the config alone, the runs of python file `filename` the tags
+        select, each (scope, phase, variants, its file's fixtures): none, and
         the file is not imported"""
+        runs = {}  # (scope, variant): one run, however many keys name it
         file_wide = False  # a key naming the whole file claims every test of it
-        for k in keys:
+        for i, k in enumerate(keys):
+            fixtures = _fixtures_for(k.keys, filename, "", "")
             for key, value in k.keys.items():
                 if key.partition(":")[0] != filename:
                     continue
@@ -899,11 +901,13 @@ class _ConfigWalk:
                 variants = _entry(value, key)[0]  # a fixtures only dict: runs once
                 for v in variants or [{}]:
                     if self.selected(nest(k.scope, v).get("tags") or []):
-                        return k.scope, k.phase, [v] if variants else None
+                        at = (i, repr(v) if variants else None)
+                        runs[at] = k.scope, k.phase, [v] if variants else None, fixtures
         top = keys[0]
         if not file_wide and self.selected(top.scope.get("tags") or []):
-            return top.scope, top.phase, None  # its unnamed tests
-        return None
+            fixtures = _fixtures_for(top.keys, filename, "", "")
+            runs.setdefault((0, None), (top.scope, top.phase, None, fixtures))
+        return list(runs.values())
 
     def _executables(self, directory, key, value, scope, phase, label):
         variants, fixtures = _entry(value, key)
@@ -934,11 +938,11 @@ class _ConfigWalk:
         scanned = self.scanned.setdefault(directory.resolve(), set())
         for py_file in files:
             if py_file.resolve() in self.seen_files:
-                continue  # reached before, runs once
-            self.seen_files.add(py_file.resolve())
+                continue  # selected before, runs once
             selecting = self._selected_by(py_file.name, keys)
             if not selecting:
                 continue  # not asked for: not imported, its keys not checked
+            self.seen_files.add(py_file.resolve())  # a later visit may select it
             try:
                 classes = classes_in_file(py_file, unittest.TestCase)
             except Exception as e:  # noqa: BLE001 - any error a module raises importing
@@ -989,18 +993,19 @@ class _ConfigWalk:
                 )
 
     def _unimportable(self, py_file, selecting, error):
-        """a python file that fails to import: a job running it, in the run
-        that selected it, which fails with the import error in its log, the
-        other tests unaffected"""
+        """a python file that fails to import: a job running it in every run
+        that selected it, each failing with the import error in its log and
+        providing what the file's fixtures declare (so their consumers do not
+        run), the other tests unaffected"""
         logger.warning(f"{py_file}: import failed, run to fail: {error}")
         module = str(py_file).replace(os.path.sep, ".")[:-3]
-        log = _unique_path(
-            str(_LOG_DIR / ".phlop" / _log_subpath(py_file.with_suffix(""))),
-            self.used_logs,
-        )
         cmd = python3_test_cmd(module, [], self.python_flags)
-        scope, phase, variants = selecting
-        self._jobs(lambda _: cmd, log, variants, scope, phase, [], _entry(None, "")[1])
+        for scope, phase, variants, fixtures in selecting:
+            log = _unique_path(
+                str(_LOG_DIR / ".phlop" / _log_subpath(py_file.with_suffix(""))),
+                self.used_logs,
+            )
+            self._jobs(lambda _: cmd, log, variants, scope, phase, [], fixtures)
 
     def _jobs(self, base, log, variants, scope, phase, test_names, fixtures):
         """a job per variant nested in `scope` (one if no variants), those the

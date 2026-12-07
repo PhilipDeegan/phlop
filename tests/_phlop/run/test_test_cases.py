@@ -486,8 +486,8 @@ class LoadConfigTestsValidationTest(unittest.TestCase):
         self._write_config("test_scratch.py:ScratchTest.test_it:\n  - tags: [x]\n")
         load_config_tests(str(self._scratch))  # should not raise
 
-    def _jobs(self, tags=None):
-        batches = load_config_tests(str(self._scratch), tags=tags)
+    def _jobs(self, tags=None, phases=None):
+        batches = load_config_tests(str(self._scratch), tags=tags, phases=phases)
         return [job for batch in batches for job in batch.tests]
 
     def _write_broken(self):
@@ -542,6 +542,45 @@ class LoadConfigTestsValidationTest(unittest.TestCase):
         self._write_config("phases:\n  - tags: [mpi]\n    test_broken.py: {}\n")
         jobs = self._jobs(tags=["mpi"])
         self.assertEqual(len([j for j in jobs if "test_broken" in j.cmd]), 1)
+
+    def test_an_import_failure_fails_in_every_selected_variant(self):
+        self._write_broken()
+        self._write_config("test_broken.py: [{tags: [a]}, {tags: [b]}]\n")
+        jobs = self._jobs(tags=["a", "b"])
+        self.assertEqual(len([j for j in jobs if "test_broken" in j.cmd]), 2)
+
+    def test_an_import_failure_fails_once_per_run(self):
+        self._write_broken()
+        self._write_config(
+            "test_broken.py:BrokenTest.test_it: [{tags: [a]}]\n"
+            "test_broken.py:BrokenTest: [{tags: [a]}]\n"
+        )
+        jobs = self._jobs(tags=["a"])
+        self.assertEqual(len([j for j in jobs if "test_broken" in j.cmd]), 1)
+
+    def test_an_import_failure_fails_in_every_phase(self):
+        self._write_broken()
+        self._write_config(
+            "phases:\n"
+            "  - name: one\n    test_broken.py: {}\n"
+            "  - name: two\n    test_broken.py: {}\n"
+        )
+        jobs = self._jobs(phases=["two"])
+        self.assertEqual(len([j for j in jobs if "test_broken" in j.cmd]), 1)
+
+    def test_an_import_failure_keeps_its_file_fixtures(self):
+        self._write_broken()
+        self._write_config("test_broken.py: {provides: [data]}\n")
+        broken = [j for j in self._jobs() if "test_broken" in j.cmd]
+        self.assertEqual(len(broken), 1)
+        self.assertEqual(broken[0].provides, {"data"})
+
+    def test_a_paths_file_is_selected_by_its_own_key(self):
+        self._write_config(
+            "paths: [test_scratch.py]\ntest_scratch.py: [{tags: [mpi]}]\n"
+        )
+        jobs = self._jobs(tags=["mpi"])
+        self.assertEqual(len([j for j in jobs if "ScratchTest.test_it" in j.cmd]), 1)
 
     def test_an_executable_key_matching_nothing_warns(self):
         self._write_config('"bin/*": [{}]\n')
