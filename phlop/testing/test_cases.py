@@ -886,18 +886,24 @@ class _ConfigWalk:
             self.selected(nest(scope, v).get("tags") or []) for v in (variants or [{}])
         )
 
-    def _may_run(self, filename, keys):
-        """could any test of python file `filename` be selected, from the config
-        alone: a file none could is not imported"""
+    def _selected_by(self, filename, keys):
+        """from the config alone, a run of python file `filename` the tags
+        select, as (scope, phase, variants): None if none could be, and then
+        the file is not imported"""
+        file_wide = False  # a key naming the whole file claims every test of it
         for k in keys:
             for key, value in k.keys.items():
-                if (
-                    key.partition(":")[0] == filename
-                    and not isinstance(value, dict)
-                    and self._any_selected(k.scope, _entry(value, key)[0])
-                ):
-                    return True
-        return self.selected(keys[0].scope.get("tags") or [])  # its unnamed tests
+                if key.partition(":")[0] != filename:
+                    continue
+                file_wide |= key == filename
+                variants = _entry(value, key)[0]  # a fixtures only dict: runs once
+                for v in variants or [{}]:
+                    if self.selected(nest(k.scope, v).get("tags") or []):
+                        return k.scope, k.phase, [v] if variants else None
+        top = keys[0]
+        if not file_wide and self.selected(top.scope.get("tags") or []):
+            return top.scope, top.phase, None  # its unnamed tests
+        return None
 
     def _executables(self, directory, key, value, scope, phase, label):
         variants, fixtures = _entry(value, key)
@@ -930,13 +936,14 @@ class _ConfigWalk:
             if py_file.resolve() in self.seen_files:
                 continue  # reached before, runs once
             self.seen_files.add(py_file.resolve())
-            if not self._may_run(py_file.name, keys):
+            selecting = self._selected_by(py_file.name, keys)
+            if not selecting:
                 continue  # not asked for: not imported, its keys not checked
             try:
                 classes = classes_in_file(py_file, unittest.TestCase)
             except Exception as e:  # noqa: BLE001 - any error a module raises importing
                 # its own failing job: the error in its log
-                self._unimportable(py_file, top, e)
+                self._unimportable(py_file, selecting, e)
                 continue
             scanned.add(py_file.name)
             all_methods = {c: _test_methods(self.loader, c) for c in classes}
@@ -981,9 +988,10 @@ class _ConfigWalk:
                     fixtures,
                 )
 
-    def _unimportable(self, py_file, top, error):
-        """a python file that fails to import: a job running it, which fails
-        with the import error in its log, the other tests unaffected"""
+    def _unimportable(self, py_file, selecting, error):
+        """a python file that fails to import: a job running it, in the run
+        that selected it, which fails with the import error in its log, the
+        other tests unaffected"""
         logger.warning(f"{py_file}: import failed, run to fail: {error}")
         module = str(py_file).replace(os.path.sep, ".")[:-3]
         log = _unique_path(
@@ -991,9 +999,8 @@ class _ConfigWalk:
             self.used_logs,
         )
         cmd = python3_test_cmd(module, [], self.python_flags)
-        self._jobs(
-            lambda _: cmd, log, None, top.scope, top.phase, [], _entry(None, "")[1]
-        )
+        scope, phase, variants = selecting
+        self._jobs(lambda _: cmd, log, variants, scope, phase, [], _entry(None, "")[1])
 
     def _jobs(self, base, log, variants, scope, phase, test_names, fixtures):
         """a job per variant nested in `scope` (one if no variants), those the

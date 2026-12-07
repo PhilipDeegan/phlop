@@ -200,7 +200,8 @@ selected is not imported (so a job runs `--tags cpp` without the python
 tests' dependencies), and an executable key none of whose runs is is not
 globbed (so a job runs the python tests without the binaries being built).
 A selected python file that fails to import is a failing job of its own,
-`python3 -um <module>`, with the error in its log; the other tests still run.
+`python3 -um <module>`, in the run that selected it (its tags, prefix and
+phase), with the error in its log; the other tests still run.
 
 ## Stalled jobs, logs and CI
 
