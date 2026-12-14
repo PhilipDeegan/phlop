@@ -286,6 +286,12 @@ def _api_name(name):
     return re.sub(r"_v\d+$", "", name or "?")
 
 
+def _scope_call(name):
+    """a runtime call's scope column: per thread default stream variants (_ptsz, _ptds) as
+    the call"""
+    return SCOPE_CALLS.get(re.sub(r"_(ptsz|ptds)$", "", _api_name(name)))
+
+
 def _kernels(db, strings):
     rows = db.execute(
         "select start, end, demangledName, shortName, gridX, gridY, gridZ, blockX,"
@@ -386,17 +392,16 @@ def _attribute(ranges, events):
 def _scopes(db, strings, tables):
     """faults to the innermost range of any thread (nsys records no thread for them),
     runtime calls to their own thread's"""
-    if "NVTX_EVENTS" not in tables:
-        return [], False
-    tid = "globalTid" if "globalTid" in _columns(db, "NVTX_EVENTS") else "0"
-    every, per_thread = [], defaultdict(list)
-    for s, e, text, text_id, g in db.execute(
-        f"select start, end, text, textId, {tid} from NVTX_EVENTS"
-        f" where eventType in {NVTX_RANGES} and end is not null and end > start"
-    ):
-        r = (s, e, text or strings.get(text_id, "?"))
-        every.append(r)
-        per_thread[g].append(r)
+    every, per_thread, tid = [], defaultdict(list), "0"
+    if "NVTX_EVENTS" in tables:  # else every event outside a range: "(no range)"
+        tid = "globalTid" if "globalTid" in _columns(db, "NVTX_EVENTS") else "0"
+        for s, e, text, text_id, g in db.execute(
+            f"select start, end, text, textId, {tid} from NVTX_EVENTS"
+            f" where eventType in {NVTX_RANGES} and end is not null and end > start"
+        ):
+            r = (s, e, text or strings.get(text_id, "?"))
+            every.append(r)
+            per_thread[g].append(r)
     by = {}
 
     def add(name, what, n):
@@ -411,7 +416,7 @@ def _scopes(db, strings, tables):
             + ("globalTid" if own else "0")
             + " from CUPTI_ACTIVITY_KIND_RUNTIME order by start"
         ):
-            if what := SCOPE_CALLS.get(_api_name(strings.get(n))):
+            if what := _scope_call(strings.get(n)):
                 calls[g].append((s, what))
         for g, events in calls.items():
             for name, what in _attribute(per_thread[g] if own else every, events):

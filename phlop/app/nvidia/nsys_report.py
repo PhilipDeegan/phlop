@@ -304,6 +304,11 @@ def compare(a, b, names=("A", "B"), top=10):
     return "\n".join(lines)
 
 
+def _count(v):
+    """a count, or a mean of counts over processes: whole as such, else two decimals"""
+    return f"{v:.0f}" if v == int(v) else f"{v:.2f}"
+
+
 def _scope_means(ps):
     """per scope name, per column, the mean over the processes"""
     out = {}
@@ -324,7 +329,9 @@ def compare_scopes(a, b, top=10):
         va = sum(d[k] or 0 for d in sa.values())
         vb = sum(d[k] or 0 for d in sb.values())
         if va or vb:
-            lines += [f"    {t:>11} {va:>10.0f} {vb:>10.0f} {_delta(va, vb):>8}"]
+            lines += [
+                f"    {t:>11} {_count(va):>10} {_count(vb):>10} {_delta(va, vb):>8}"
+            ]
 
     def events(d, n):
         return sum(v or 0 for v in d.get(n, {}).values())
@@ -332,7 +339,7 @@ def compare_scopes(a, b, top=10):
     names = sorted(set(sa) | set(sb), key=lambda n: -abs(events(sb, n) - events(sa, n)))
     for n in names[:top]:
         va, vb = events(sa, n), events(sb, n)
-        lines += [f"    {'events':>11} {va:>10.0f} {vb:>10.0f} {_delta(va, vb):>8}  "
+        lines += [f"    {'events':>11} {_count(va):>10} {_count(vb):>10} {_delta(va, vb):>8}  "
                   + _short(n or "(no range)")]  # fmt: skip
     return lines
 

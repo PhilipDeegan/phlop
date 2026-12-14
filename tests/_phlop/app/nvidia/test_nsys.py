@@ -229,7 +229,7 @@ class ScopesTest(unittest.TestCase):
         db = sqlite3.connect(path)
         db.executescript(SCOPES_SCHEMA)
         names = ["cudaMallocManaged_v6000", "cudaFree_v3020", "cudaStreamSynchronize_v3020",
-                 "cudaLaunchKernel_v7000"]  # fmt: skip
+                 "cudaLaunchKernel_v7000", "cudaStreamSynchronize_ptsz_v7000"]  # fmt: skip
         db.executemany("insert into StringIds values (?, ?)", list(enumerate(names)))
         db.executemany(
             "insert into NVTX_EVENTS values (?, ?, 59, ?, null, ?)",
@@ -239,7 +239,7 @@ class ScopesTest(unittest.TestCase):
         db.executemany(
             "insert into CUPTI_ACTIVITY_KIND_RUNTIME values (?, ?, ?, ?)",
             [(12, 13, 0, 1), (16, 17, 0, 2), (18, 19, 1, 1), (30, 31, 2, 1),
-             (45, 46, 2, 1), (46, 47, 3, 1), (110, 111, 2, 1)],
+             (45, 46, 2, 1), (46, 47, 3, 1), (110, 111, 2, 1), (95, 96, 4, 1)],
         )  # fmt: skip
         # 17: sort [10,20) and copy [15,60) open, sort the shorter; 30: copy (45) inside
         #  step (100); 55: copy; 120: none
@@ -263,7 +263,7 @@ class ScopesTest(unittest.TestCase):
         self.assertEqual(
             (s["copy"].allocs, s["copy"].syncs), (1, 0)
         )  # its own thread's
-        self.assertEqual(s["step"].syncs, 1)
+        self.assertEqual(s["step"].syncs, 2)  # the per thread stream's sync too (_ptsz)
         self.assertEqual(s[""].syncs, 1)  # outside every range
         self.assertEqual((s["sort"].host_faults, s["copy"].host_faults), (1, 2))
         self.assertEqual(s[""].host_faults, 1)
@@ -278,6 +278,29 @@ class ScopesTest(unittest.TestCase):
         self.assertIn("(no range)", text)
         self.assertIn("| sort |", report.markdown([self.p]))
         self.assertIn("per scope events", report.compare([self.p], [self.p]))
+
+    def test_mean_counts(self):  # a mean over processes keeps its fraction
+        self.assertEqual((report._count(0.25), report._count(2.0)), ("0.25", "2"))
+
+    def test_no_ranges(self):  # no NVTX_EVENTS table: every event outside a range
+        path = os.path.join(self.tmp, "no_nvtx.sqlite")
+        db = sqlite3.connect(path)
+        db.executescript(
+            "\n".join(
+                l
+                for l in SCOPES_SCHEMA.splitlines()
+                if "NVTX" not in l and l.strip() != "globalTid int);"
+            )
+        )
+        db.execute("insert into StringIds values (0, 'cudaStreamSynchronize_v3020')")
+        db.execute("insert into CUPTI_ACTIVITY_KIND_RUNTIME values (1, 2, 0, 1)")
+        db.execute("insert into CUDA_UM_CPU_PAGE_FAULT_EVENTS values (3)")
+        db.commit()
+        db.close()
+        p = nsys.parse(path)
+        s = {x.name: x for x in p.scopes}
+        self.assertTrue(p.um)
+        self.assertEqual((s[""].syncs, s[""].host_faults), (1, 1))
 
 
 def _gpu():
