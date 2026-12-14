@@ -30,6 +30,26 @@ TRACE = "cuda,nvtx"
 COPY_KINDS = {1: "H2D", 2: "D2H", 8: "D2D", 10: "P2P", 11: "UVM H2D", 12: "UVM D2H"}
 PAGEABLE = 0
 NVTX_RANGES = (59, 60)  # push/pop, start/end
+# --um: managed memory page faults traced, host and GPU, counted per scope
+UM_FAULTS = ("--cuda-um-cpu-page-faults=true", "--cuda-um-gpu-page-faults=true")
+# runtime calls counted per scope, by kind
+SCOPE_CALLS = {
+    **dict.fromkeys(
+        (
+            "cudaMalloc",
+            "cudaMallocManaged",
+            "cudaMallocAsync",
+            "cudaMallocHost",
+            "cudaHostAlloc",
+        ),
+        "allocs",
+    ),
+    **dict.fromkeys(("cudaFree", "cudaFreeAsync", "cudaFreeHost"), "frees"),
+    **dict.fromkeys(
+        ("cudaDeviceSynchronize", "cudaStreamSynchronize", "cudaEventSynchronize"),
+        "syncs",
+    ),
+}
 # MPI calls that aren't communication
 MPI_SETUP = re.compile(r"^MPI_(Init|Init_thread|Finalize|Comm_\w+|Type_\w+|Op_\w+)$")
 
@@ -183,6 +203,26 @@ class Call:
 
 
 @dataclass
+class Scope:
+    """what happened inside an NVTX range, the innermost one open (phlop's scopes with
+    -DPHLOP_NVTX, mkn.gpu's ranges): managed memory page faults on the host and the GPU,
+    allocations, frees and host syncs. The name "" is outside every range"""
+
+    name: str
+    host_faults: int = 0
+    gpu_faults: int = 0
+    allocs: int = 0
+    frees: int = 0
+    syncs: int = 0
+
+    @property
+    def events(self):
+        return (
+            self.host_faults + self.gpu_faults + self.allocs + self.frees + self.syncs
+        )
+
+
+@dataclass
 class Gap:
     length: int
     start: int
@@ -208,6 +248,11 @@ class Profile:
     nvtx: list = field(default_factory=list)
     mpi: list = field(default_factory=list)
     gaps: list = field(default_factory=list)
+    scopes: list = field(default_factory=list)  # Scope, most events first
+    um: bool = False  # page faults traced (nsys --cuda-um-*-page-faults)
+
+    def scope_total(self, what):
+        return sum(getattr(s, what) for s in self.scopes)
 
     @property
     def span(self):
@@ -239,6 +284,12 @@ def _strings(db):
 
 def _api_name(name):
     return re.sub(r"_v\d+$", "", name or "?")
+
+
+def _scope_call(name):
+    """a runtime call's scope column: per thread default stream variants (_ptsz, _ptds) as
+    the call"""
+    return SCOPE_CALLS.get(re.sub(r"_(ptsz|ptds)$", "", _api_name(name)))
 
 
 def _kernels(db, strings):
@@ -321,6 +372,68 @@ def _innermost(ranges, t):
     return next((n for s, e, n in ranges if s <= t < e), "")
 
 
+def _columns(db, table):
+    return {r[1] for r in db.execute(f"pragma table_info({table})")}
+
+
+def _attribute(ranges, events):
+    """per event (time, what), sorted by time, (innermost range's name, what): a sweep with
+    the ranges open at each time, the shortest wins (ranges of threads running at once
+    overlap without nesting)"""
+    ranges, i, active = sorted(ranges), 0, []
+    for t, what in events:
+        while i < len(ranges) and ranges[i][0] <= t:
+            active.append(ranges[i])
+            i += 1
+        active = [r for r in active if r[1] > t]
+        yield (min(active, key=lambda r: r[1] - r[0])[2] if active else ""), what
+
+
+def _scopes(db, strings, tables):
+    """faults to the innermost range of any thread (nsys records no thread for them),
+    runtime calls to their own thread's"""
+    every, per_thread, tid = [], defaultdict(list), "0"
+    if "NVTX_EVENTS" in tables:  # else every event outside a range: "(no range)"
+        tid = "globalTid" if "globalTid" in _columns(db, "NVTX_EVENTS") else "0"
+        for s, e, text, text_id, g in db.execute(
+            f"select start, end, text, textId, {tid} from NVTX_EVENTS"
+            f" where eventType in {NVTX_RANGES} and end is not null and end > start"
+        ):
+            r = (s, e, text or strings.get(text_id, "?"))
+            every.append(r)
+            per_thread[g].append(r)
+    by = {}
+
+    def add(name, what, n):
+        s = by.setdefault(name, Scope(name))
+        setattr(s, what, getattr(s, what) + n)
+
+    if "CUPTI_ACTIVITY_KIND_RUNTIME" in tables:
+        own = tid != "0" and "globalTid" in _columns(db, "CUPTI_ACTIVITY_KIND_RUNTIME")
+        calls = defaultdict(list)
+        for s, n, g in db.execute(
+            "select start, nameId, "
+            + ("globalTid" if own else "0")
+            + " from CUPTI_ACTIVITY_KIND_RUNTIME order by start"
+        ):
+            if what := _scope_call(strings.get(n)):
+                calls[g].append((s, what))
+        for g, events in calls.items():
+            for name, what in _attribute(per_thread[g] if own else every, events):
+                add(name, what, 1)
+    um = False
+    for table, what, count in (
+        ("CUDA_UM_CPU_PAGE_FAULT_EVENTS", "host_faults", "1"),
+        ("CUDA_UM_GPU_PAGE_FAULT_EVENTS", "gpu_faults", "numberOfPageFaults"),
+    ):
+        if table in tables:
+            um = True
+            rows = db.execute(f"select start, {count} from {table} order by start")
+            for name, n in _attribute(every, rows):
+                add(name, what, n)
+    return sorted(by.values(), key=lambda s: -s.events), um
+
+
 def _mpi(db, strings, tables):
     rows = []
     for t in ("MPI_COLLECTIVES_EVENTS", "MPI_P2P_EVENTS", "MPI_START_WAIT_EVENTS",
@@ -383,6 +496,7 @@ def parse(path):
         if "NVTX_EVENTS" in tables:
             p.nvtx, ranges = _nvtx(db, strings, Coverage(busy))
         p.gaps = [Gap(n, s, _innermost(ranges, s + n // 2)) for n, s in gaps(busy)]
+        p.scopes, p.um = _scopes(db, strings, tables)
         p.mpi = _mpi(db, strings, tables)
         return p
     finally:

@@ -5,6 +5,9 @@
 #   python3 -m phlop.run.nsys --show                 the latest run again
 #   python3 -m phlop.run.nsys --show run.nsys-rep    a profile from elsewhere, eg a cluster
 #   python3 -m phlop.run.nsys --compare ID1 ID2      eg master vs a branch
+#   python3 -m phlop.run.nsys --um ./exe             also managed memory page faults
+# per scope (innermost NVTX range: phlop's scopes with -DPHLOP_NVTX, mkn.gpu's ranges):
+#  page faults (--um), allocations, frees and host syncs
 # --md FILE writes markdown with mermaid charts (- for stdout)
 # MPI: mpirun -n 4 python3 -m phlop.run.mpi_nsys ./exe   per rank, finds stragglers
 
@@ -24,6 +27,7 @@ def cli_args_parser(description="nsys with short reports"):
         extra='more nsys options, eg -e="--capture-range=cudaProfilerApi"',
         outdir="where nsys's files go",
         quiet="hide the program's output",
+        um="trace managed memory page faults (host and GPU), counted per scope",
         top="rows per report section",
         all="details for every process, not only the slowest",
         md="also write a markdown report, with mermaid charts, - for stdout",
@@ -39,12 +43,18 @@ def cli_args_parser(description="nsys with short reports"):
     parser.add_argument("-e", "--extra", default="", help=_help.extra)
     parser.add_argument("-o", "--outdir", default=str(nsys.OUTDIR), help=_help.outdir)
     parser.add_argument("-q", "--quiet", action="store_true", help=_help.quiet)
+    parser.add_argument("--um", action="store_true", help=_help.um)
     parser.add_argument("--top", type=int, default=10, help=_help.top)
     parser.add_argument("--all", action="store_true", help=_help.all)
     parser.add_argument("--md", default="", help=_help.md)
     parser.add_argument("--show", nargs="*", default=None, help=_help.show)
     parser.add_argument("--compare", nargs=2, default=None, help=_help.compare)
     return parser
+
+
+def extra(cli_args):
+    """nsys options: --um's, then -e's (which can override them)"""
+    return [*(nsys.UM_FAULTS if cli_args.um else ()), *shlex.split(cli_args.extra)]
 
 
 def _name(spec, default):
@@ -88,7 +98,7 @@ def run(cli_args):
         raise ValueError("nothing to run")
     rc, run_id = nsys.run(
         cli_args.remaining,
-        shlex.split(cli_args.extra),
+        extra(cli_args),
         cli_args.outdir,
         cli_args.quiet,
         trace=cli_args.trace,

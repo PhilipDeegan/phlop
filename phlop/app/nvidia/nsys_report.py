@@ -174,6 +174,7 @@ def detail(p, top=10):
         lines += ["  longest GPU gaps: " + ", ".join(
             fmt_ns(g.length) + (f" in '{g.nvtx}'" if g.nvtx else "") for g in p.gaps
         )]  # fmt: skip
+    lines += scopes(p, top)
     for title, calls in (("CUDA API", p.api), ("MPI", p.mpi)):
         if calls:
             lines += [f"  {title}, host time: " + ", ".join(
@@ -181,6 +182,36 @@ def detail(p, top=10):
             )]  # fmt: skip
     if h := hints(p):
         lines += ["  hints:"] + [f"    - {s}" for s in h]
+    return lines
+
+
+SCOPE_COLUMNS = (("host_faults", "host faults"), ("gpu_faults", "GPU faults"),
+                 ("allocs", "allocs"), ("frees", "frees"), ("syncs", "syncs"))  # fmt: skip
+
+
+def _scope_columns(p):
+    """the columns with anything in them: faults only when traced (--um)"""
+    return [
+        (k, t) for k, t in SCOPE_COLUMNS if p.scope_total(k) or (p.um and "faults" in k)
+    ]
+
+
+def scopes(p, top=10):
+    """per scope (innermost NVTX range): managed memory page faults, allocations, syncs"""
+    cols = _scope_columns(p)
+    if not cols:
+        return []
+    lines = ["  per scope (innermost NVTX range), most events first:"]
+    lines += ["    " + " ".join(f"{t:>11}" for _, t in cols) + "  scope"]
+    lines += [
+        "    " + " ".join(f"{p.scope_total(k):>11}" for k, _ in cols) + "  (total)"
+    ]
+    for s in p.scopes[:top]:
+        lines += [
+            "    "
+            + " ".join(f"{getattr(s, k):>11}" for k, _ in cols)
+            + f"  {_short(s.name or '(no range)')}"
+        ]
     return lines
 
 
@@ -269,7 +300,48 @@ def compare(a, b, names=("A", "B"), top=10):
             lines += [
                 f"    {fmt_ns(va):>10} {fmt_ns(vb):>10} {_delta(va, vb):>8}  {_short(n)}"
             ]
+    lines += compare_scopes(a, b, top)
     return "\n".join(lines)
+
+
+def _count(v):
+    """a count, or a mean of counts over processes: whole as such, else two decimals"""
+    return f"{v:.0f}" if v == int(v) else f"{v:.2f}"
+
+
+def _scope_means(ps):
+    """per scope name, per column, the mean over the processes"""
+    out = {}
+    for p in ps:
+        for s in p.scopes:
+            d = out.setdefault(s.name, dict.fromkeys(k for k, _ in SCOPE_COLUMNS))
+            for k, _ in SCOPE_COLUMNS:
+                d[k] = (d[k] or 0) + getattr(s, k) / len(ps)
+    return out
+
+
+def compare_scopes(a, b, top=10):
+    sa, sb = _scope_means(a), _scope_means(b)
+    if not (sa or sb):
+        return []
+    lines = ["  per scope events (means per process), totals then largest changes:"]
+    for k, t in SCOPE_COLUMNS:
+        va = sum(d[k] or 0 for d in sa.values())
+        vb = sum(d[k] or 0 for d in sb.values())
+        if va or vb:
+            lines += [
+                f"    {t:>11} {_count(va):>10} {_count(vb):>10} {_delta(va, vb):>8}"
+            ]
+
+    def events(d, n):
+        return sum(v or 0 for v in d.get(n, {}).values())
+
+    names = sorted(set(sa) | set(sb), key=lambda n: -abs(events(sb, n) - events(sa, n)))
+    for n in names[:top]:
+        va, vb = events(sa, n), events(sb, n)
+        lines += [f"    {'events':>11} {_count(va):>10} {_count(vb):>10} {_delta(va, vb):>8}  "
+                  + _short(n or "(no range)")]  # fmt: skip
+    return lines
 
 
 # ------------------------------------------------------------------- markdown
@@ -350,6 +422,11 @@ def _md_detail(p, top):
                 for r in p.nvtx[:top]
             ],
         ) + [""]
+    if cols := _scope_columns(p):
+        out += _md_table(
+            ("scope", *(t for _, t in cols)),
+            [(s.name or "(no range)", *(getattr(s, k) for k, _ in cols)) for s in p.scopes[:top]],
+        ) + [""]  # fmt: skip
     if h := hints(p):
         out += ["**hints**", ""] + [f"- {s}" for s in h] + [""]
     return out
