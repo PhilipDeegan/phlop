@@ -37,7 +37,7 @@ def main():
     mpi_ranks.begin(cli_args.outdir, rid, rank)
     rc, _ = nsys.run(
         cli_args.remaining,
-        rn.shlex.split(cli_args.extra),
+        rn.extra(cli_args),
         cli_args.outdir,
         cli_args.quiet,
         run_id=rid,
